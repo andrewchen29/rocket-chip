@@ -34,6 +34,46 @@ object CustomInstructions {
   def CUSTOM3_RD         = BitPat("b?????????????????100?????1111011")
   def CUSTOM3_RD_RS1     = BitPat("b?????????????????110?????1111011")
   def CUSTOM3_RD_RS1_RS2 = BitPat("b?????????????????111?????1111011")
+
+  // ============================================================================
+  // CIM Coprocessor Instructions
+  // ============================================================================
+  //
+  // CIM uses CUSTOM0 (0x0B), CUSTOM1 (0x2B), and CUSTOM2 (0x5B) opcodes with
+  // non-standard encoding. Unlike standard RoCC which uses bits[14:12] for
+  // xd/xs1/xs2 control flags, CIM uses those bits as part of wl_addr field.
+  //
+  // CIM Instruction Encoding:
+  //   [31:30] rram_funct    - 00=read/write, 11=CIM (IMC/NMC)
+  //   [29:27] rram_ymux     - Column mux select (3-bit)
+  //   [26:17] rram_data_addr - For read/write: 10-bit data/register address
+  //           [26] rram_mode - For CIM: 0=IMC, 1=NMC
+  //   [16:7]  rram_wl_addr  - Word line address (10-bit) -- includes bits[14:12]!
+  //   [6:0]   opcode        - 0x0B/0x2B/0x5B
+  //
+  // Since bits[14:12] are part of wl_addr (not xd/xs1/xs2), we cannot use the
+  // standard CUSTOM*_RS1, CUSTOM*_RS1_RS2, etc. patterns which match on those bits.
+  //
+  // Solution: Define CIM patterns that match based ONLY on:
+  //   - bits[31:30] (rram_funct): 00=read/write, 11=CIM
+  //   - bits[6:0] (opcode): 0x0B, 0x2B, or 0x5B
+  // These patterns leave bits[29:7] (including bits[14:12]) as don't-care (?).
+  //
+  // To avoid overlap with standard RoCC CUSTOM*_RS1 etc. patterns which also
+  // use the same opcodes, we must REMOVE those standard patterns from RoCCDecode
+  // when using CIM, since CIM owns the entire CUSTOM0/1/2 opcode space.
+
+  // CIM RRAM Read/Write: funct=00 (bits[31:30])
+  // Matches: opcode=CUSTOM0 (0x0B), CUSTOM1 (0x2B), or CUSTOM2 (0x5B)
+  def CIM_RRAM_RW_CUSTOM0 = BitPat("b00???????????????????????0001011")
+  def CIM_RRAM_RW_CUSTOM1 = BitPat("b00???????????????????????0101011")
+  def CIM_RRAM_RW_CUSTOM2 = BitPat("b00???????????????????????1011011")
+
+  // CIM IMC/NMC: funct=11 (bits[31:30])
+  // Matches: opcode=CUSTOM0 (0x0B), CUSTOM1 (0x2B), or CUSTOM2 (0x5B)
+  def CIM_RRAM_CIM_CUSTOM0 = BitPat("b11???????????????????????0001011")
+  def CIM_RRAM_CIM_CUSTOM1 = BitPat("b11???????????????????????0101011")
+  def CIM_RRAM_CIM_CUSTOM2 = BitPat("b11???????????????????????1011011")
 }
 
 object CustomCSRs {

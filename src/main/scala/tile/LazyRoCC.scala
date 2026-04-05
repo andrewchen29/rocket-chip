@@ -115,6 +115,211 @@ trait HasLazyRoCCModule extends CanHavePTWModule
   val roccCSRIOs = outer.roccs.map(_.module.io.csrs)
 }
 
+case class CIMConfig() {
+  val rram_bank_size = 48
+  // Reduced array sizes for RV32 compatibility and faster VCS compilation
+  // Original: 1024x1024 = 1M registers (caused VCS to hang for 4+ hours)
+  // Reduced: 64x64 = 4K registers (manageable for simulation)
+  val rram_row_size = 64
+  val rram_col_size = 64
+
+  val sram_bank_size = 8
+  val sram_row_size = 64
+  val sram_col_size = 64
+
+  val regfile_size = 256
+}
+
+class CIMCoprocessor(opcodes: OpcodeSet, val cimConfig: CIMConfig = CIMConfig())(implicit p: Parameters) extends LazyRoCC(opcodes, roccCSRs = Seq(CustomCSR(0x7c2, BigInt((1L << 32) - 1), Some(BigInt(0))))) {
+  override lazy val module = new CIMCoprocessorModuleImp(this)
+  // Set a unique module name for the CIM coprocessor
+  override lazy val desiredName = "CIMCoprocessor"
+  // Prevent this module from being inlined into the parent (RocketTile)
+  // By default, LazyModules with only identity nodes are inlined
+  override def shouldBeInlined: Boolean = false
+}
+class RRAMCell extends Bundle {
+  val data = UInt(2.W)
+}
+
+class CIMCoprocessorModuleImp(outer: CIMCoprocessor)(implicit p: Parameters) extends LazyRoCCModuleImp(outer)
+  with HasCoreParameters {
+  // Set explicit module name to preserve as separate Verilog module
+  override def desiredName: String = "CIMCoprocessorModule"
+
+  // Access CIMConfig values from outer LazyModule
+  val config = outer.cimConfig
+
+  // consider one bank for now
+  // Use dontTouch to prevent FIRRTL from optimizing away these arrays
+  // even if their outputs are not directly connected to module outputs
+  val rram = RegInit(VecInit.fill(config.rram_col_size, config.rram_row_size)(0.U(2.W).asTypeOf(new RRAMCell)))
+  val sram = RegInit(VecInit.fill(config.sram_col_size, config.sram_row_size)(0.U(xLen.W)))
+  val regfile = Mem(config.regfile_size, UInt(xLen.W))
+
+  // Mark arrays as dontTouch to prevent DCE
+  dontTouch(rram)
+  dontTouch(sram)
+
+  val cim_csr = io.csrs.head.value
+
+  val rw_mask = cim_csr(2,0)
+
+  // SRAM configs
+  val sram_bank_sel = cim_csr(6,3)
+  val sram_format = cim_csr(7)
+
+  // RRAM configs
+  val scale_part_2 = cim_csr(13,7)
+  val accu_num = cim_csr(15,14)
+  val rram_format = cim_csr(17,16)
+  val rram_bank_sel = cim_csr(26,18)
+  val rram_align_mode = cim_csr(27)
+
+  val test_mode = cim_csr(28)
+
+  val cmd = Queue(io.cmd)
+  val cmd_inst = cmd.bits.inst.asTypeOf(UInt(32.W))
+
+  val is_sram = cmd.bits.inst.opcode(6,2) === "b00010".U
+  val is_rram = cmd.bits.inst.opcode(6,2) === "b01010".U
+  val is_functions = cmd.bits.inst.opcode(6,2) === "b10110".U
+
+  val data_addr = cmd_inst(26,17)
+  val rram_wl_addr = cmd_inst(16,7)
+  val rram_bl_addr = cmd_inst(23,17)
+  val rram_data_addr = cmd_inst(26,17)
+  val rram_funct = cmd_inst(31,30)
+  val rram_ymux = cmd_inst(29,27)
+
+  val rram_mode = cmd_inst(26)
+  val rram_cell_type = cmd_inst(25,24)
+
+  // State tracking for RRAM write operations
+  val rram_write_pending = RegInit(false.B)
+  val rram_write_wl_addr = Reg(UInt(10.W))
+  val rram_write_ymux = Reg(UInt(3.W))
+
+  // Decode operations
+  val doRRAMRead  = is_rram && rram_funct === 0.U && rram_mode === 0.U
+  val doRRAMWrite = is_rram && rram_funct === 0.U && rram_mode === 1.U
+
+  // Memory response handling for RRAM write
+  // Capture the memory response data - use dontTouch to prevent DCE
+  val mem_resp_data = dontTouch(WireDefault(io.mem.resp.bits.data))
+
+  when (io.mem.resp.valid && rram_write_pending) {
+    // Write response data to 8 consecutive RRAM locations
+    for (i <- 0 until 8) {
+      // Write only the last 16 bits to 16 bits of RRAM cell
+      val cell_data = mem_resp_data(i*2+1, i*2)
+      val col_offset = (i * 8).U(10.W)
+      rram(rram_write_wl_addr(5,0))((rram_write_ymux +& col_offset)(5,0)).data := cell_data
+    }
+    rram_write_pending := false.B
+  }
+
+  // Control logic for memory requests
+  when (io.mem.req.fire && doRRAMWrite) {
+    rram_write_pending := true.B
+    rram_write_wl_addr := rram_wl_addr
+    rram_write_ymux := rram_ymux
+  }
+
+  // RRAM Read: Concatenate 8 consecutive RRAM cells into 16-bit value (2 bits per cell)
+  val rram_read_data_16b = Wire(UInt(16.W))
+  val rram_cells = Wire(Vec(8, UInt(2.W)))
+  for (i <- 0 until 8) {
+    // Read 2-bit data from each RRAM cell
+    val col_offset = (i * 8).U(10.W)
+    rram_cells(i) := rram(rram_wl_addr(5,0))((rram_ymux +& col_offset)(5,0)).data
+  }
+  // Concatenate 8 cells (2 bits each) into 16-bit value
+  rram_read_data_16b := Cat(rram_cells(7), rram_cells(6), rram_cells(5), rram_cells(4),
+                            rram_cells(3), rram_cells(2), rram_cells(1), rram_cells(0))
+
+  // Zero-extend to xLen bits (16 bits in LSB, rest padded with zeros)
+  val rram_read_data = dontTouch(Cat(0.U((xLen - 16).W), rram_read_data_16b))
+
+  when (cmd.fire && doRRAMRead) {
+    regfile(data_addr) := rram_read_data
+  }
+
+  // Add a read from regfile to make it observable (prevents DCE)
+  // This creates a data path from regfile that FIRRTL can see
+  val regfile_read_data = dontTouch(regfile(data_addr))
+
+  // Stall conditions
+  val stallRRAMWrite = doRRAMWrite && !io.mem.req.ready
+  val stallResp = cmd.bits.inst.xd && !io.resp.ready
+
+  cmd.ready := !rram_write_pending && !stallRRAMWrite && !stallResp
+
+  // Response data multiplexer
+  // Include regfile_read_data to make the regfile observable
+  val resp_data = MuxCase(0.U, Seq(
+    test_mode    -> cim_csr,
+    doRRAMRead   -> rram_read_data,
+    // When reading from CIM internal register, return regfile data
+    (is_rram && rram_funct === 1.U) -> regfile_read_data
+  ))
+
+  // Mark response data as dontTouch to prevent DCE
+  dontTouch(resp_data)
+
+  // PROC RESPONSE INTERFACE
+  //
+  // IMPORTANT: The Rocket Core writes RoCC responses to the GPR register file
+  // unconditionally when io.resp.valid is true, regardless of the wxd bit in
+  // the decoded instruction. The wxd bit only controls scoreboard hazard checking,
+  // NOT whether the response data is actually written to registers.
+  //
+  // Since CIM uses non-standard instruction encoding where bits[14:12] are part
+  // of wl_addr (not xd/xs1/xs2), and CIM internal operations write to internal
+  // CIM registers (not GPRs), we should NEVER send responses to avoid corrupting
+  // GPRs. The only exception is test_mode which explicitly wants to return data.
+  //
+  // For normal CIM operations (RRAM read/write, IMC, NMC), the results stay
+  // within the CIM coprocessor and are NOT returned to the CPU.
+  val shouldRespond = test_mode  // Only respond in test mode, never for normal CIM ops
+  io.resp.valid := cmd.valid && shouldRespond && !rram_write_pending && !stallRRAMWrite
+  io.resp.bits.data := resp_data
+  // Preserve rd field from instruction for correct scoreboard clearing
+  // Core uses io.resp.bits.rd to determine which scoreboard bit to clear
+  io.resp.bits.rd := cmd.bits.inst.rd
+
+  io.busy := cmd.valid || rram_write_pending
+  io.interrupt := false.B
+
+  // ASSERTIONS: Catch architectural mismatches between CIM and Core expectations
+  when (io.resp.fire) {
+    assert(io.resp.bits.rd === cmd.bits.inst.rd,
+      "CIM response rd must match instruction rd for correct scoreboard clearing")
+    assert(test_mode,
+      "CIM response should only be sent in test mode")
+  }
+
+  // Verify instruction encoding matches operation type to prevent Core/CIM mismatch
+  // CIM does not write to GPR, so RRAM operations should have xd=0
+  when (cmd.fire && is_rram) {
+    assert(!cmd.bits.inst.xd,
+      "CIM RRAM operations should have xd=0 (CIM does not write to GPR)")
+  }
+
+  // MEMORY REQUEST INTERFACE
+  io.mem.req.valid := cmd.valid && doRRAMWrite && !rram_write_pending && !stallResp
+  io.mem.req.bits.addr := data_addr // Might need to align to 8-byte boundary
+  io.mem.req.bits.tag := 0.U
+  io.mem.req.bits.cmd := M_XRD
+  io.mem.req.bits.size := log2Ceil(8).U
+  io.mem.req.bits.signed := false.B
+  io.mem.req.bits.data := 0.U
+  io.mem.req.bits.phys := false.B
+  io.mem.req.bits.dprv := cmd.bits.status.dprv
+  io.mem.req.bits.dv := cmd.bits.status.dv
+  io.mem.req.bits.no_resp := false.B
+}
+
 class AccumulatorExample(opcodes: OpcodeSet, val n: Int = 4)(implicit p: Parameters) extends LazyRoCC(opcodes) {
   override lazy val module = new AccumulatorExampleModuleImp(this)
 }

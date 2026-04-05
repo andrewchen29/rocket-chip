@@ -21,7 +21,7 @@ import freechips.rocketchip.resources.{
   DTSModel, DTSCompat, DTSTimebase, BigIntHexContext
 }
 import freechips.rocketchip.tile.{
-  MaxHartIdBits, RocketTileParams, BuildRoCC, AccumulatorExample, OpcodeSet, TranslatorExample, CharacterCountExample, BlackBoxExample
+  MaxHartIdBits, RocketTileParams, BuildRoCC, AccumulatorExample, OpcodeSet, TranslatorExample, CharacterCountExample, BlackBoxExample, CIMConfig, CIMCoprocessor
 }
 import freechips.rocketchip.util.{ClockGateModelFile, SystemFileName}
 import scala.reflect.ClassTag
@@ -161,6 +161,22 @@ class TileAttachConfig[T <: CanAttachTile](f: T => T, locationOpt: Option[Hierar
   def atTileIds(ids: Int*) = new TileAttachConfig(f, locationOpt, tileIdOpt ++ ids)
 }
 
+class WithCIM extends Config((site, here, up) => {
+  case BuildRoCC => List(
+    (p: Parameters) => {
+      val cim = LazyModule(new CIMCoprocessor(OpcodeSet.custom0 | OpcodeSet.custom1 | OpcodeSet.custom2, CIMConfig())(p))
+      cim
+    })
+})
+
+class WithAccumulator extends Config((site, here, up) => {
+  case BuildRoCC => List(
+    (p: Parameters) => {
+      val accumulator = LazyModule(new AccumulatorExample(OpcodeSet.custom0, n = 4)(p))
+      accumulator
+    })
+})
+
 class WithRoccExample extends Config((site, here, up) => {
   case BuildRoCC => List(
     (p: Parameters) => {
@@ -279,7 +295,7 @@ class WithCustomMemPort (base_addr: BigInt, base_size: BigInt, data_width: Int, 
                       base = base_addr,
                       size = base_size,
                       beatBytes = data_width/8,
-                      idBits = id_bits, 
+                      idBits = id_bits,
                       maxXferBytes = maxXferBytes), 1))
 })
 
@@ -300,7 +316,7 @@ class WithCustomMMIOPort (base_addr: BigInt, base_size: BigInt, data_width: Int,
                       base = base_addr,
                       size = base_size,
                       beatBytes = data_width/8,
-                      idBits = id_bits, 
+                      idBits = id_bits,
                       maxXferBytes = maxXferBytes))
 })
 
